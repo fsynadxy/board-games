@@ -1,0 +1,7 @@
+# 大文件用 tools/fetch_assets.sh 下载
+voices/
+assets/fonts/
+# 渲染中间产物（配音缓存 build/voice 例外：它是逐句质检过的版本，Melo 每次合成都略有不同）
+build/*
+!build/voice/
+__pycache__/
