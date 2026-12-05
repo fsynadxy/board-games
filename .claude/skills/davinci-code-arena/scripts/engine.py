@@ -9,16 +9,18 @@
   进行中想看就用 live（打印给发牌员），确实要明文文件再用 export。
 - 洗牌完全由随机种子决定：开局公布种子的 SHA-256，终局公布种子，reveal 会按种子重放核对。
 - 规则按原版：牌分黑白两色，颜色是公开信息（立着的牌背能看出颜色），只有数字是暗的。
+- 必错的猜测（同一张牌再猜已排除的数字，或猜的颜色和数字自己已经看得到）按原版是合法的：默认照常结算，
+  只在发牌员输出和直播稿里标 ⚠️，方便解说，也不掩盖模型之间的差距。init 加 --guard 时改为退回让选手重交。
 
 输出约定：要转发给选手的内容夹在「═══ 以下原文转发给 …」和「═══ 转发结束 ═══」之间，
 只转发这两行之间的文字；其余输出都只给发牌员看，可能含双方底牌。
 
 命令（除 init / verify 外都要 --key）：
-  init     --names 甲,乙 [--persona-a ..] [--persona-b ..] [--first A|B] [--title ..] [--live ..] [--force]
+  init     --names 甲,乙 [--persona-a ..] [--persona-b ..] [--first A|B] [--title ..] [--live ..] [--guard] [--force]
   prompt   --player A [--again]     选手的开局消息（--again：同一位选手的下一局）
   open     --player A  < 回复       记录开场 JSON
   start    --player A               回合开始：摸牌并打印该选手视图（重复执行会原样再打印一遍）
-  play     --player A  < 回复       结算这一手（必错的猜测会被退回，不改状态）
+  play     --player A  < 回复       结算这一手（必错的猜测默认照常结算并标 ⚠️；init 加 --guard 则退回重交）
   status                            上帝视角局面、轮到谁、是否结束
   comment  --text ..                发牌员插话，记进直播稿
   live     [--tail N]               打印直播稿（发牌员看，含底牌）
@@ -365,7 +367,7 @@ def cmd_init(a):
           'pref': {'A': None, 'B': None}, 'wrong': {}, 'events': [], 'seen': {'A': 0, 'B': 0},
           'turns': [], 'winner': None, 'opened': [], 'finals': [], 'names': {'A': names[0], 'B': names[1]},
           'personas': {'A': a.persona_a or '', 'B': a.persona_b or ''}, 'title': a.title, 'live': live,
-          'draws': [], 'final_views': {}, 'live_chunks': []}
+          'draws': [], 'final_views': {}, 'live_chunks': [], 'guard': bool(a.guard)}
     for p in 'AB':
         st['rows'][p] = []
         for i, t in enumerate(sorted(hands[p], key=sortkey), 1):
@@ -400,6 +402,7 @@ def cmd_init(a):
     print(f'{N["A"]}（A）：{god_row(st, "A")}')
     print(f'{N["B"]}（B）：{god_row(st, "B")}')
     print(f'直播稿对局中加密保存，终局 reveal 时导出到：{live}')
+    print('必错的猜测：' + ('退回重交（--guard）' if a.guard else '照原版规则结算，标 ⚠️'))
 
 
 def cmd_prompt(a, key):
@@ -420,6 +423,8 @@ def cmd_prompt(a, key):
         '<<NAME>>': N[p], '<<OPP>>': N[OPP[p]], '<<ME>>': p, '<<OPPID>>': OPP[p],
         '<<PERSONA>>': (f'【你的人设】\n{per}。人设只影响你说话的语气，策略完全由你自己决定，请认真地想赢。\n'
                         if per else '【目标】\n请认真地想赢。\n'),
+        '<<GUARD>>': ('必错的猜测会被我退回、请你重交：比如在同一张牌上再猜一个已经被排除的数字，'
+                      '或者猜的颜色和数字你已经看得到（在你手里或已经翻开）。\n' if st.get('guard') else ''),
         '<<VIEW>>': v,
     }
     for k_, v_ in repl.items():
@@ -519,11 +524,12 @@ def cmd_play(a, key):
             die(f'{tid} 的 number 不是整数')
         if not 0 <= num <= 11:
             die(f'{tid} 的 number 必须在 0–11 之间')
-        why = certainly_wrong(st, p, tid, num)
-        if why:
-            die(f'这一猜必错：{why}。请换一个数字或换一张牌重交')
+        if st.get('guard'):
+            why = certainly_wrong(st, p, tid, num)
+            if why:
+                die(f'这一猜必错：{why}。请换一个数字或换一张牌重交')
         combo = (st['tiles'][tid]['c'], num)
-        if combo in combos:
+        if st.get('guard') and combo in combos:
             die(f'计划里有两张牌都猜成了{CN[combo[0]]}{num}，同一张牌不可能出现两次')
         seen.add(tid)
         combos.add(combo)
@@ -550,10 +556,11 @@ def cmd_play(a, key):
     done = 0
     for tid, num in plan:
         t = st['tiles'][tid]
+        blunder = certainly_wrong(st, p, tid, num)
         ok = t['n'] == num
         done += 1
         st['events'].append({'type': 'guess', 'p': p, 'target': tid, 'num': num, 'ok': ok})
-        rec['results'].append({'target': tid, 'num': num, 'actual': t['n'], 'ok': ok})
+        rec['results'].append({'target': tid, 'num': num, 'actual': t['n'], 'ok': ok, 'blunder': blunder})
         if ok:
             t['rev'] = True
             if not hidden(st, o):
@@ -602,7 +609,8 @@ def cmd_play(a, key):
     L += ['', f'💬 「{talk}」', '', f'🎙️ {note}', '']
     for r in rec['results']:
         mark = '✅ 猜中' if r['ok'] else f'❌ 猜错（实际是 {r["actual"]}）'
-        L.append(f'- 猜 {r["target"]}（{CN[st["tiles"][r["target"]]["c"]]}）是 {r["num"]} → {mark}')
+        L.append(f'- 猜 {r["target"]}（{CN[st["tiles"][r["target"]]["c"]]}）是 {r["num"]} → {mark}'
+                 + (f'　⚠️ 必错的一猜：{r["blunder"]}' if r.get('blunder') else ''))
     if skipped:
         L.append('- 计划中未执行：' + '、'.join(f'{t}→{x}' for t, x in skipped))
     if placed:
@@ -617,7 +625,8 @@ def cmd_play(a, key):
 
     print(DEALER_ONLY)
     for r in rec['results']:
-        print(f'{"✅" if r["ok"] else "❌"} {r["target"]} 猜 {r["num"]}（实际 {r["actual"]}）')
+        print(f'{"✅" if r["ok"] else "❌"} {r["target"]} 猜 {r["num"]}（实际 {r["actual"]}）'
+              + (f'　⚠️ 必错的一猜：{r["blunder"]}' if r.get('blunder') else ''))
     if skipped:
         print('未执行：' + '、'.join(f'{t}→{x}' for t, x in skipped))
     if placed:
@@ -800,6 +809,7 @@ def main():
     s.add_argument('--first', choices=['A', 'B'], help='指定先手；不给则由种子随机（掷硬币）')
     s.add_argument('--title', default='第一局')
     s.add_argument('--live', default='live.md', help='终局导出的直播稿文件名；已存在会自动加 -2、-3 后缀')
+    s.add_argument('--guard', action='store_true', help='退回必错的猜测（表演赛更好看；比较模型时别开）')
     s.add_argument('--force', action='store_true')
     s = add('prompt', player=True)
     s.add_argument('--again', action='store_true')

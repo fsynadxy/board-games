@@ -2,7 +2,7 @@
 """引擎自检。改过 engine.py 后跑一下：python3 scripts/selftest.py [随机局数]
 
 覆盖：随机完整对局（牌序不变量、种子复验）、牌堆摸空后的自翻分支、prompt/start/final-prompt 重复执行不丢事件、
-回复里夹文字或草稿时的 JSON 提取、必错猜测被退回且不改状态、对局中直播稿不落明文、
+回复里夹文字或草稿时的 JSON 提取、必错猜测（--guard 退回且不改状态；默认照常结算并标 ⚠️）、对局中直播稿不落明文、
 系列赛直播稿不互相覆盖、--again / comment / history / live / export。
 """
 import json
@@ -33,8 +33,8 @@ def forwarded(out):
     return m.group(1)
 
 
-def new_game(d, live='live.md', first=None, force=True):
-    extra = (['--first', first] if first else []) + (['--force'] if force else [])
+def new_game(d, live='live.md', first=None, force=True, guard=False):
+    extra = (['--first', first] if first else []) + (['--force'] if force else []) + (['--guard'] if guard else [])
     out = run(d, 'init', '--names', 'X,Y', '--live', live, *extra).stdout
     return re.search(r'KEY=(\w+)', out).group(1)
 
@@ -106,7 +106,7 @@ def finish(d, key):
 
 
 def scenario_checks(d):
-    key = new_game(d, first='A')
+    key = new_game(d, first='A', guard=True)
     kb = bytes.fromhex(key)
     live = engine.load(d, kb)['live']
     # prompt 重复执行不推进游标
@@ -177,6 +177,25 @@ def scenario_checks(d):
     assert '编号从头开始' in forwarded(out)
 
 
+def blunder_default_check(d):
+    """默认（不加 --guard）：必错的猜测照原版规则结算，只标 ⚠️，模板里也不提「会被退回」。"""
+    key = new_game(d, live='blunder.md', first='A')
+    kb = bytes.fromhex(key)
+    assert '会被我退回' not in forwarded(run(d, 'prompt', '--key', key, '--player', 'A').stdout)
+    open_both(d, key)
+    run(d, 'start', '--key', key, '--player', 'A')
+    st = engine.load(d, kb)
+    tid = engine.hidden(st, 'B')[0]
+    mine = next(t for t in st['tiles'] if t[0] == 'A' and st['tiles'][t]['c'] == st['tiles'][tid]['c'])
+    bad = st['tiles'][mine]['n']
+    out = run(d, 'play', '--key', key, '--player', 'A', stdin=json.dumps({'guesses': [{'target': tid, 'number': bad}]})).stdout
+    assert '必错的一猜' in out and '❌' in out, out
+    assert engine.load(d, kb)['turn'] == 'B'
+    assert '必错的一猜' in run(d, 'live', '--key', key, '--tail', '2').stdout
+    play_out(d, key, kb)
+    finish(d, key)
+
+
 def pool_empty_check(d):
     """一直猜错，把牌堆摸空，走「猜错自翻」分支。"""
     key = new_game(d, live='empty.md')
@@ -191,6 +210,7 @@ def pool_empty_check(d):
 def main(n_games=15):
     with tempfile.TemporaryDirectory() as d:
         scenario_checks(d)
+        blunder_default_check(d)
         pool_empty_check(d)
         for i in range(n_games):
             key = new_game(d, live=f'r{i}.md', first=random.choice([None, 'A', 'B']))
@@ -198,7 +218,7 @@ def main(n_games=15):
             open_both(d, key)
             play_out(d, key, kb)
             finish(d, key)
-    print(f'场景检查、牌堆摸空分支、{n_games} 局随机对局：全部通过')
+    print(f'场景检查（--guard 退回 / 默认标记必错）、牌堆摸空分支、{n_games} 局随机对局：全部通过')
 
 
 if __name__ == '__main__':
