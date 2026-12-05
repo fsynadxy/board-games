@@ -12,20 +12,23 @@
 - 必错的猜测（同一张牌再猜已排除的数字，或猜的颜色和数字自己已经看得到）按原版是合法的：默认照常结算，
   只在发牌员输出和直播稿里标 ⚠️，方便解说，也不掩盖模型之间的差距。init 加 --guard 时改为退回让选手重交。
 
+选手两种接法：常驻模式（同一个子代理打完整局，每手只发增量视图）；自包含模式（--full，每手发一份
+带规则、全部公开记录和它自己之前发言的完整提示词，适合每手新开一个子代理或用命令行一次性调用，见 arena.py）。
+
 输出约定：要转发给选手的内容夹在「═══ 以下原文转发给 …」和「═══ 转发结束 ═══」之间，
 只转发这两行之间的文字；其余输出都只给发牌员看，可能含双方底牌。
 
 命令（除 init / verify 外都要 --key）：
-  init     --names 甲,乙 [--persona-a ..] [--persona-b ..] [--first A|B] [--title ..] [--live ..] [--guard] [--force]
-  prompt   --player A [--again]     选手的开局消息（--again：同一位选手的下一局）
+  init     --names 甲,乙 [--persona-a ..] [--persona-b ..] [--first A|B] [--title ..] [--live ..] [--dealer ..] [--guard] [--force]
+  prompt   --player A [--again|--full]  选手的开局消息（--again：常驻选手的下一局；--full：自包含版）
   open     --player A  < 回复       记录开场 JSON
-  start    --player A               回合开始：摸牌并打印该选手视图（重复执行会原样再打印一遍）
+  start    --player A [--full]      回合开始：摸牌并打印该选手视图（--full：带规则和全部记录的自包含版；重复执行原样再打印）
   play     --player A  < 回复       结算这一手（必错的猜测默认照常结算并标 ⚠️；init 加 --guard 则退回重交）
   status                            上帝视角局面、轮到谁、是否结束
   comment  --text ..                发牌员插话，记进直播稿
   live     [--tail N]               打印直播稿（发牌员看，含底牌）
   export   [--out 路径]             把直播稿导出成明文文件（对局中导出有泄底风险）
-  final-prompt --player A           终局消息
+  final-prompt --player A [--full]  终局消息（--full：自包含版）
   final    --player A  < 回复       记录终局感言
   reveal                            公开种子、按种子复验，并导出最终直播稿
   history  --player A               该选手视角的完整公开记录
@@ -283,14 +286,14 @@ def opening_view(st, v):
 
 
 def turn_view(st, v):
-    """生成回合视图并推进「已看到」的游标。只在 start 第一次执行时调用。"""
+    """生成回合视图并推进「已看到」的游标。只在 start 第一次执行时调用。
+    返回 (常驻版, 核心版)：常驻版带「上次以来发生的事」；核心版不带，给自包含提示词拼装用。"""
     N = st['names']
-    L = [f'━━ {st["title"]} · 第 {st["turn_no"]} 手 · 轮到你（{N[v]}，编号 {v}）━━']
+    head = f'━━ {st["title"]} · 第 {st["turn_no"]} 手 · 轮到你（{N[v]}，编号 {v}）━━'
     new = events_since(st, v)
     st['seen'][v] = len(st['events'])
-    if new:
-        L.append('【上次以来发生的事】')
-        L += ['- ' + x for x in new]
+    inc = (['【上次以来发生的事】'] + ['- ' + x for x in new]) if new else []
+    L = []
     L += board_view(st, v)
     pend = st['pending']
     tid = pend['tid']
@@ -305,7 +308,48 @@ def turn_view(st, v):
     else:
         L.append('【牌堆已空】本回合不摸牌。若猜错，你必须翻开一张自己的暗牌：请在 reveal_if_wrong 里指定。')
     L.append('请只回复本回合 JSON。')
-    return '\n'.join(L)
+    return '\n'.join([head] + inc + L), '\n'.join([head] + L)
+
+
+def history_block(st, v):
+    lines = [fmt_event(st, e, v) for e in st['events']]
+    lines = [x for x in lines if x]
+    return '【到目前为止的公开记录】\n' + ('\n'.join('- ' + x for x in lines) if lines else '（还没有任何事件）')
+
+
+def own_notes(st, v):
+    out = []
+    for r in st['turns']:
+        if r['p'] != v:
+            continue
+        when = '开场' if r['turn'] == 0 else f'第 {r["turn"]} 手'
+        out.append(f'- {when}：💬「{r.get("talk", "")}」　🎙️ {r.get("note", "")}')
+    return ('【你自己之前的场上发言和观众解说】\n' + '\n'.join(out)) if out else ''
+
+
+MEMORY = {
+    'keep': '这局会打很多回合：每轮到你，我就把最新局面发给你，之前的对话你都记得。',
+    'full': ('这局会打很多回合。每轮到你，我都会把规则、到目前为止的全部公开记录、你自己之前的场上发言和观众解说'
+             '一起发给你，所以你不需要记得之前的对话，以这条消息为准即可。'),
+}
+
+
+def render_prompt(st, p, memory, task, view):
+    N = st['names']
+    tpl = open(TEMPLATE, encoding='utf-8').read().split('<!-- TEMPLATE START -->', 1)[1]
+    per = st['personas'][p]
+    repl = {
+        '<<NAME>>': N[p], '<<OPP>>': N[OPP[p]], '<<ME>>': p, '<<OPPID>>': OPP[p],
+        '<<MEMORY>>': MEMORY[memory], '<<TASK>>': task,
+        '<<PERSONA>>': (f'【你的人设】\n{per}。人设只影响你说话的语气，策略完全由你自己决定，请认真地想赢。\n'
+                        if per else '【目标】\n请认真地想赢。\n'),
+        '<<GUARD>>': ('必错的猜测会被我退回、请你重交：比如在同一张牌上再猜一个已经被排除的数字，'
+                      '或者猜的颜色和数字你已经看得到（在你手里或已经翻开）。\n' if st.get('guard') else ''),
+        '<<VIEW>>': view,
+    }
+    for k_, v_ in repl.items():
+        tpl = tpl.replace(k_, v_)
+    return re.sub(r'\n{3,}', '\n\n', tpl).strip()
 
 
 def forward(st, p, text):
@@ -367,7 +411,8 @@ def cmd_init(a):
           'pref': {'A': None, 'B': None}, 'wrong': {}, 'events': [], 'seen': {'A': 0, 'B': 0},
           'turns': [], 'winner': None, 'opened': [], 'finals': [], 'names': {'A': names[0], 'B': names[1]},
           'personas': {'A': a.persona_a or '', 'B': a.persona_b or ''}, 'title': a.title, 'live': live,
-          'draws': [], 'final_views': {}, 'live_chunks': [], 'guard': bool(a.guard)}
+          'draws': [], 'final_views': {}, 'final_full': {}, 'live_chunks': [], 'guard': bool(a.guard),
+          'dealer': a.dealer or '运行本 skill 的 AI 助手'}
     for p in 'AB':
         st['rows'][p] = []
         for i, t in enumerate(sorted(hands[p], key=sortkey), 1):
@@ -383,7 +428,7 @@ def cmd_init(a):
         return f"**{N[p]}**（编号 {p}{'，' + per if per else ''}）"
 
     log(st, f'# 达芬奇密码 · {a.title}：{N["A"]} vs {N["B"]}')
-    log(st, f"- 发牌员：Claude（胜负由规则引擎判定）\n"
+    log(st, f"- 发牌员：{st['dealer']}（胜负由规则引擎判定）\n"
             f"- 选手：{who('A')} vs {who('B')}\n"
             f"- 洗牌种子的 SHA-256（终局公布种子，可复验）：`{st['seed_hash']}`\n"
             f"- 先手：**{N[first]}**{'（按约定指定）' if a.first else '（由种子随机决定）'}\n"
@@ -417,19 +462,7 @@ def cmd_prompt(a, key):
                 '"next_draw": "black 或 white"}\n\n' + v)
         forward(st, p, text)
         return
-    tpl = open(TEMPLATE, encoding='utf-8').read().split('<!-- TEMPLATE START -->', 1)[1]
-    per = st['personas'][p]
-    repl = {
-        '<<NAME>>': N[p], '<<OPP>>': N[OPP[p]], '<<ME>>': p, '<<OPPID>>': OPP[p],
-        '<<PERSONA>>': (f'【你的人设】\n{per}。人设只影响你说话的语气，策略完全由你自己决定，请认真地想赢。\n'
-                        if per else '【目标】\n请认真地想赢。\n'),
-        '<<GUARD>>': ('必错的猜测会被我退回、请你重交：比如在同一张牌上再猜一个已经被排除的数字，'
-                      '或者猜的颜色和数字你已经看得到（在你手里或已经翻开）。\n' if st.get('guard') else ''),
-        '<<VIEW>>': v,
-    }
-    for k_, v_ in repl.items():
-        tpl = tpl.replace(k_, v_)
-    forward(st, p, tpl.strip())
+    forward(st, p, render_prompt(st, p, 'full' if a.full else 'keep', '下面是你的开局信息，请回复开场 JSON：', v))
 
 
 def cmd_open(a, key):
@@ -466,7 +499,7 @@ def cmd_start(a, key):
         die('还有选手没开场：' + '、'.join(N[q] for q in missing) + '。先把 prompt 发给它，再用 open 记录开场 JSON')
     pend = st['pending']
     if pend and pend['turn'] == st['turn_no'] and pend.get('view'):
-        forward(st, p, pend['view'])      # 重复执行：原样再打印，不再摸牌
+        forward(st, p, full_turn(st, p) if a.full else pend['view'])   # 重复执行：原样再打印，不再摸牌
         return
     color = st['pref'][p] or 'black'
     pool = st['pool']
@@ -484,10 +517,16 @@ def cmd_start(a, key):
         st['pending'] = {'turn': st['turn_no'], 'tid': tid, 'wanted': color}
         st['events'].append({'type': 'draw', 'p': p, 'c': t['c']})
         st['draws'].append({'p': p, 'wanted': color, 'c': t['c'], 'n': t['n']})
-    text = turn_view(st, p)
-    st['pending']['view'] = text
+    st['pending']['view'], st['pending']['core'] = turn_view(st, p)
     save(a.dir, st, key)
-    forward(st, p, text)
+    forward(st, p, full_turn(st, p) if a.full else st['pending']['view'])
+
+
+def full_turn(st, p):
+    """自包含版：规则 + 全部公开记录 + 自己之前的发言 + 本回合局面。选手不需要记得任何前情。"""
+    parts = [history_block(st, p), own_notes(st, p), st['pending']['core']]
+    return render_prompt(st, p, 'full', '下面是到目前为止的记录和本回合的局面，请回复本回合 JSON：',
+                         '\n\n'.join(x for x in parts if x))
 
 
 def cmd_play(a, key):
@@ -687,15 +726,24 @@ def cmd_final_prompt(a, key):
     N = st['names']
     if not st['winner']:
         die('对局还没结束')
-    if p in st['final_views']:
-        forward(st, p, st['final_views'][p])   # 重复执行：原样再打印
+    store = st['final_full'] if a.full else st['final_views']
+    if p in store:
+        forward(st, p, store[p])   # 重复执行：原样再打印
         return
     L = [f'━━ {st["title"]} · 终局 ━━']
-    new = events_since(st, p)
-    st['seen'][p] = len(st['events'])
-    if new:
-        L.append('【上次以来发生的事】')
-        L += ['- ' + x for x in new]
+    if a.full:
+        L.insert(0, f'你是「{N[p]}」（编号 {p}），刚刚和 AI 选手「{N[OPP[p]]}」打完一局有观众的「达芬奇密码」。'
+                    '我是这局的发牌员。下面是整局的公开记录和全部亮牌。\n')
+        L.append(history_block(st, p))
+        notes = own_notes(st, p)
+        if notes:
+            L.append(notes)
+    else:
+        new = events_since(st, p)
+        st['seen'][p] = len(st['events'])
+        if new:
+            L.append('【上次以来发生的事】')
+            L += ['- ' + x for x in new]
     L.append('【全部亮牌】')
     for q in (p, OPP[p]):
         who = '你' if q == p else N[q]
@@ -705,7 +753,7 @@ def cmd_final_prompt(a, key):
              '"audience_note": "给观众的复盘（3–5 句、200 字以内）：这局的关键转折、你哪一手的取舍现在怎么看。'
              '同样只写结论和要点，不需要复述完整推理。"}')
     text = '\n'.join(L)
-    st['final_views'][p] = text
+    store[p] = text
     save(a.dir, st, key)
     forward(st, p, text)
 
@@ -810,10 +858,15 @@ def main():
     s.add_argument('--title', default='第一局')
     s.add_argument('--live', default='live.md', help='终局导出的直播稿文件名；已存在会自动加 -2、-3 后缀')
     s.add_argument('--guard', action='store_true', help='退回必错的猜测（表演赛更好看；比较模型时别开）')
+    s.add_argument('--dealer', default='', help='直播稿里发牌员的称呼，默认「运行本 skill 的 AI 助手」')
     s.add_argument('--force', action='store_true')
     s = add('prompt', player=True)
-    s.add_argument('--again', action='store_true')
-    for name in ('open', 'start', 'play', 'history', 'final-prompt', 'final'):
+    s.add_argument('--again', action='store_true', help='常驻选手的下一局')
+    s.add_argument('--full', action='store_true', help='自包含版（每手新开选手时用）')
+    for name in ('start', 'final-prompt'):
+        s = add(name, player=True)
+        s.add_argument('--full', action='store_true', help='自包含版：带规则和全部公开记录')
+    for name in ('open', 'play', 'history', 'final'):
         add(name, player=True)
     add('status')
     s = add('comment')

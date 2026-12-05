@@ -3,7 +3,8 @@
 
 覆盖：随机完整对局（牌序不变量、种子复验）、牌堆摸空后的自翻分支、prompt/start/final-prompt 重复执行不丢事件、
 回复里夹文字或草稿时的 JSON 提取、必错猜测（--guard 退回且不改状态；默认照常结算并标 ⚠️）、对局中直播稿不落明文、
-系列赛直播稿不互相覆盖、--again / comment / history / live / export。
+系列赛直播稿不互相覆盖、--again / comment / history / live / export、
+自包含模式（--full）和 arena.py 用假选手跑完整局。
 """
 import json
 import os
@@ -196,6 +197,38 @@ def blunder_default_check(d):
     finish(d, key)
 
 
+def full_mode_check(d):
+    """自包含模式：每份提示词都带规则、全部公开记录、自己之前的发言；重复执行原样再打印。"""
+    key = new_game(d, live='full.md', first='A')
+    kb = bytes.fromhex(key)
+    t = forwarded(run(d, 'prompt', '--key', key, '--player', 'A', '--full').stdout)
+    assert '不需要记得之前的对话' in t and '【规则】' in t and '请回复开场 JSON' in t
+    assert '之前的对话你都记得' in forwarded(run(d, 'prompt', '--key', key, '--player', 'A').stdout)
+    open_both(d, key)
+    v1 = forwarded(run(d, 'start', '--key', key, '--player', 'A', '--full').stdout)
+    v2 = forwarded(run(d, 'start', '--key', key, '--player', 'A', '--full').stdout)
+    assert v1 == v2 and '【到目前为止的公开记录】' in v1 and '【规则】' in v1 and '请回复本回合 JSON' in v1
+    assert 'Y 说：「hi B」' in v1 and '【你自己之前的场上发言和观众解说】' in v1
+    assert len(engine.load(d, kb)['draws']) == 1
+    st = play_out(d, key, kb)
+    f1 = forwarded(run(d, 'final-prompt', '--key', key, '--player', 'B', '--full').stdout)
+    assert '整局的公开记录' in f1 and '【全部亮牌】' in f1
+    assert f1 == forwarded(run(d, 'final-prompt', '--key', key, '--player', 'B', '--full').stdout)
+    finish(d, key)
+
+
+def arena_check(d):
+    """arena.py 用假选手跑完整局（假选手会故意交不合格的回复，考验重问）。"""
+    key = new_game(d, live='arena.md')
+    mock = os.path.join(os.path.dirname(ENG), 'mock_player.py')
+    r = subprocess.run([sys.executable, os.path.join(os.path.dirname(ENG), 'arena.py'), '--dir', d, '--key', key,
+                        '--cmd-a', f'"{sys.executable}" "{mock}"', '--cmd-b', f'"{sys.executable}" "{mock}"',
+                        '--retries', '6'], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    assert '对局结束' in r.stdout
+    assert '复验通过' in run(d, 'reveal', '--key', key).stdout
+
+
 def pool_empty_check(d):
     """一直猜错，把牌堆摸空，走「猜错自翻」分支。"""
     key = new_game(d, live='empty.md')
@@ -211,6 +244,8 @@ def main(n_games=15):
     with tempfile.TemporaryDirectory() as d:
         scenario_checks(d)
         blunder_default_check(d)
+        full_mode_check(d)
+        arena_check(d)
         pool_empty_check(d)
         for i in range(n_games):
             key = new_game(d, live=f'r{i}.md', first=random.choice([None, 'A', 'B']))
@@ -218,7 +253,7 @@ def main(n_games=15):
             open_both(d, key)
             play_out(d, key, kb)
             finish(d, key)
-    print(f'场景检查（--guard 退回 / 默认标记必错）、牌堆摸空分支、{n_games} 局随机对局：全部通过')
+    print(f'场景检查（--guard 退回 / 默认标记必错）、自包含模式、arena.py 跑局、牌堆摸空分支、{n_games} 局随机对局：全部通过')
 
 
 if __name__ == '__main__':
