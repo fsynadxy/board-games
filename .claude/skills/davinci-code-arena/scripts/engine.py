@@ -2,22 +2,30 @@
 # -*- coding: utf-8 -*-
 """达芬奇密码 · AI 对局发牌引擎（两人局，24 张，无百搭）
 
-发牌员（Claude）用它发牌、生成各方视图、判定猜牌、写观众直播稿。
-- 对局状态加密存在 <dir>/state.bin；密钥只在 init 时打印一次，之后每条命令用 --key 传入，不落盘。
-- 洗牌完全由随机种子决定：开局公布种子的 SHA-256，终局公布种子，reveal 会自动按种子复算核对。
-- 直播稿（上帝视角，含选手写给观众的解说）写在 <dir>/<live>。
+发牌员用它发牌、生成各方视图、判定猜牌、记直播稿。
+- 对局状态加密存在 <dir>/state.bin。密钥只在 init 时打印一次，之后每条命令用 --key 传入，不落盘。
+- 直播稿（上帝视角，含双方底牌和选手写给观众的解说）在对局进行中也加密存放：
+  选手子代理有读文件的能力，明文直播稿等于把底牌摆在桌上。对局结束 reveal 时才导出明文。
+  进行中想看就用 live（打印给发牌员），确实要明文文件再用 export。
+- 洗牌完全由随机种子决定：开局公布种子的 SHA-256，终局公布种子，reveal 会按种子重放核对。
+- 规则按原版：牌分黑白两色，颜色是公开信息（立着的牌背能看出颜色），只有数字是暗的。
 
-常用命令（除 init / verify 外都要 --key）：
+输出约定：要转发给选手的内容夹在「═══ 以下原文转发给 …」和「═══ 转发结束 ═══」之间，
+只转发这两行之间的文字；其余输出都只给发牌员看，可能含双方底牌。
+
+命令（除 init / verify 外都要 --key）：
   init     --names 甲,乙 [--persona-a ..] [--persona-b ..] [--first A|B] [--title ..] [--live ..] [--force]
-  prompt   --player A [--again]     给选手的开局消息（--again：同一位选手的下一局）
-  open     --player A  < JSON       记录开场发言
-  start    --player A               回合开始：摸牌并打印该选手视图（原样转发给选手）
-  play     --player A  < JSON       结算这一手
-  status                            上帝视角局面 + 轮到谁 / 是否结束
-  comment  --text ..                发牌员插话写进直播稿
-  final-prompt --player A           终局消息（原样转发给选手）
-  final    --player A  < JSON       记录终局感言
-  reveal                            公开种子并自动复验
+  prompt   --player A [--again]     选手的开局消息（--again：同一位选手的下一局）
+  open     --player A  < 回复       记录开场 JSON
+  start    --player A               回合开始：摸牌并打印该选手视图（重复执行会原样再打印一遍）
+  play     --player A  < 回复       结算这一手（必错的猜测会被退回，不改状态）
+  status                            上帝视角局面、轮到谁、是否结束
+  comment  --text ..                发牌员插话，记进直播稿
+  live     [--tail N]               打印直播稿（发牌员看，含底牌）
+  export   [--out 路径]             把直播稿导出成明文文件（对局中导出有泄底风险）
+  final-prompt --player A           终局消息
+  final    --player A  < 回复       记录终局感言
+  reveal                            公开种子、按种子复验，并导出最终直播稿
   history  --player A               该选手视角的完整公开记录
   verify   --seed S [--first A|B]   独立复算开局与牌堆顺序
 """
@@ -36,6 +44,7 @@ TEMPLATE = os.path.join(HERE, '..', 'references', 'player_prompt.md')
 OPP = {'A': 'B', 'B': 'A'}
 CN = {'black': '黑', 'white': '白'}
 COLORS = ('black', 'white')
+DEALER_ONLY = '【发牌员专用 · 可能含双方底牌，不要转发给选手】'
 
 
 def die(msg, code=2):
@@ -174,6 +183,45 @@ def board_line(st):
             f"{N['B']}（暗 {len(hidden(st, 'B'))}）`{god_row(st, 'B')}`　｜　牌堆 黑{b} 白{w}")
 
 
+def visible_to(st, p):
+    """选手 p 看得到数字的牌：自己所有的牌（含刚摸到的），以及双方已翻开的牌。"""
+    seen = set()
+    for tid, t in st['tiles'].items():
+        if tid[0] == p or t['rev']:
+            seen.add((t['c'], t['n']))
+    return seen
+
+
+def certainly_wrong(st, p, tid, num):
+    """必错的猜测：返回原因；否则返回 None。只用选手 p 自己掌握的信息判断。"""
+    if num in st['wrong'].get(tid, []):
+        return f'{tid} 之前已经被猜错过 {num}'
+    c = st['tiles'][tid]['c']
+    if (c, num) in visible_to(st, p):
+        return f'{CN[c]}{num} 你已经看得到（在你手里或已经翻开），{tid} 不可能是 {num}'
+    return None
+
+
+# ───────────────────────── 直播稿（对局中加密） ─────────────────────────
+def log(st, text):
+    st.setdefault('live_chunks', []).append(text.rstrip('\n'))
+
+
+def live_text(st):
+    return '\n\n'.join(st.get('live_chunks', [])) + '\n'
+
+
+def free_path(path):
+    """目标文件已存在就自动加后缀，免得系列赛把上一局的直播稿盖掉。"""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    k = 2
+    while os.path.exists(f'{base}-{k}{ext}'):
+        k += 1
+    return f'{base}-{k}{ext}'
+
+
 # ───────────────────────── 公开记录与视图 ─────────────────────────
 def fmt_event(st, e, v):
     N = st['names']
@@ -206,9 +254,8 @@ def fmt_event(st, e, v):
     return None
 
 
-def new_events(st, v):
+def events_since(st, v):
     lines = [fmt_event(st, e, v) for e in st['events'][st['seen'][v]:]]
-    st['seen'][v] = len(st['events'])
     return [x for x in lines if x]
 
 
@@ -224,55 +271,81 @@ def board_view(st, v):
     ]
 
 
-def view(st, v, opening=False):
+def opening_view(st, v):
     N = st['names']
-    L = []
-    if opening:
-        L.append(f'━━ {st["title"]} · 开局 · 你是 {N[v]}（编号 {v}）━━')
-        L.append(f'先手：{N[st["first"]]}' + ('（就是你）' if st['first'] == v else ''))
-    else:
-        L.append(f'━━ {st["title"]} · 第 {st["turn_no"]} 手 · 轮到你（{N[v]}，编号 {v}）━━')
-    new = new_events(st, v)
+    L = [f'━━ {st["title"]} · 开局 · 你是 {N[v]}（编号 {v}）━━',
+         f'先手：{N[st["first"]]}' + ('（就是你）' if st['first'] == v else '')]
+    L += board_view(st, v)
+    L.append('请只回复开场 JSON。')
+    return '\n'.join(L)
+
+
+def turn_view(st, v):
+    """生成回合视图并推进「已看到」的游标。只在 start 第一次执行时调用。"""
+    N = st['names']
+    L = [f'━━ {st["title"]} · 第 {st["turn_no"]} 手 · 轮到你（{N[v]}，编号 {v}）━━']
+    new = events_since(st, v)
+    st['seen'][v] = len(st['events'])
     if new:
         L.append('【上次以来发生的事】')
         L += ['- ' + x for x in new]
     L += board_view(st, v)
-    if opening:
-        L.append('请只回复开场 JSON。')
+    pend = st['pending']
+    tid = pend['tid']
+    if tid:
+        t = st['tiles'][tid]
+        if pend.get('wanted') and pend['wanted'] != t['c']:
+            L.append(f'（你想摸{CN[pend["wanted"]]}牌，但{CN[pend["wanted"]]}牌已经摸完了，改摸了一张{CN[t["c"]]}牌。）')
+        i = slot(st, v, t)
+        row = st['rows'][v][:i] + [tid] + st['rows'][v][i:]
+        L.append(f'【你本回合摸到】{tid}：{CN[t["c"]]}{t["n"]}。它的位置将是 {where(row, i)}——'
+                 f'你猜中后停手则暗插，猜错则明插。')
     else:
-        tid = st['pending']['tid']
-        if tid:
-            t = st['tiles'][tid]
-            i = slot(st, v, t)
-            row = st['rows'][v][:i] + [tid] + st['rows'][v][i:]
-            L.append(f'【你本回合摸到】{tid}：{CN[t["c"]]}{t["n"]}。它的位置将是 {where(row, i)}——'
-                     f'你猜中后停手则暗插，猜错则明插。')
-        else:
-            L.append('【牌堆已空】本回合不摸牌。若猜错，你必须翻开一张自己的暗牌：请在 reveal_if_wrong 里指定。')
-        L.append('请只回复本回合 JSON。')
+        L.append('【牌堆已空】本回合不摸牌。若猜错，你必须翻开一张自己的暗牌：请在 reveal_if_wrong 里指定。')
+    L.append('请只回复本回合 JSON。')
     return '\n'.join(L)
 
 
-# ───────────────────────── 输入输出 ─────────────────────────
-def read_json():
+def forward(st, p, text):
+    N = st['names']
+    print(f'═══ 以下原文转发给 {N[p]}（{p}）═══')
+    print(text)
+    print('═══ 转发结束 ═══')
+
+
+# ───────────────────────── 读选手回复 ─────────────────────────
+def read_reply(*want):
+    """从选手回复里取 JSON。
+    回复可能夹着说明文字、代码块，甚至先写一版草稿再写正式版：先试整段解析，
+    不行就从每个「{」起逐个尝试解析，取最后一个含有所需字段的对象。"""
     raw = sys.stdin.read()
-    m = re.search(r'\{.*\}', raw, re.S)
-    if not m:
-        die('没找到 JSON：请让选手只回复一个 JSON 对象')
+    s = raw.strip()
+    s = re.sub(r'^```(?:json)?\s*|\s*```$', '', s)
     try:
-        return json.loads(m.group(0))
-    except json.JSONDecodeError as ex:
-        die(f'JSON 解析失败：{ex}')
+        obj = json.loads(s)
+        if isinstance(obj, dict) and (not want or any(k in obj for k in want)):
+            return obj
+    except json.JSONDecodeError:
+        pass
+    dec = json.JSONDecoder()
+    found = []
+    for m in re.finditer(r'\{', raw):
+        try:
+            obj, _ = dec.raw_decode(raw, m.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+    good = [o for o in found if not want or any(k in o for k in want)]
+    if not good:
+        die('没在回复里找到可解析的 JSON' + (f'（需要含有 {"/".join(want)} 字段）' if want else '')
+            + '：请让选手只回复一个 JSON 对象')
+    return good[-1]
 
 
 def text_field(obj, k):
     v = obj.get(k) or ''
     return str(v).strip()
-
-
-def append_live(st, text):
-    with open(st['live'], 'a', encoding='utf-8') as f:
-        f.write(text.rstrip('\n') + '\n\n')
 
 
 # ───────────────────────── 子命令 ─────────────────────────
@@ -286,13 +359,13 @@ def cmd_init(a):
     key_hex = secrets.token_hex(16)
     seed = secrets.token_hex(16)
     pool, hands, first = make_deal(seed, a.first)
-    live = os.path.join(a.dir, a.live)
+    live = free_path(os.path.join(a.dir, a.live))
     st = {'seed': seed, 'seed_hash': sha(seed), 'first_fixed': a.first, 'pool': pool, 'tiles': {}, 'rows': {},
           'counter': {}, 'first': first, 'turn': first, 'turn_no': 1, 'pending': None,
           'pref': {'A': None, 'B': None}, 'wrong': {}, 'events': [], 'seen': {'A': 0, 'B': 0},
-          'turns': [], 'winner': None, 'opened': [], 'names': {'A': names[0], 'B': names[1]},
+          'turns': [], 'winner': None, 'opened': [], 'finals': [], 'names': {'A': names[0], 'B': names[1]},
           'personas': {'A': a.persona_a or '', 'B': a.persona_b or ''}, 'title': a.title, 'live': live,
-          'draws': []}
+          'draws': [], 'final_views': {}, 'live_chunks': []}
     for p in 'AB':
         st['rows'][p] = []
         for i, t in enumerate(sorted(hands[p], key=sortkey), 1):
@@ -300,7 +373,6 @@ def cmd_init(a):
             st['tiles'][tid] = {'c': t['c'], 'n': t['n'], 'rev': False}
             st['rows'][p].append(tid)
         st['counter'][p] = 4
-    save(a.dir, st, bytes.fromhex(key_hex))
     N = st['names']
     b, w = pool_count(st)
 
@@ -308,43 +380,41 @@ def cmd_init(a):
         per = st['personas'][p]
         return f"**{N[p]}**（编号 {p}{'，' + per if per else ''}）"
 
-    with open(live, 'w', encoding='utf-8') as f:
-        f.write(f'# 达芬奇密码 · {a.title}：{N["A"]} vs {N["B"]}\n\n')
-    append_live(st,
-                f"- 发牌员：Claude（胜负由规则引擎判定）\n"
-                f"- 选手：{who('A')} vs {who('B')}\n"
-                f"- 洗牌种子的 SHA-256（终局公布种子，可复验）：`{st['seed_hash']}`\n"
-                f"- 先手：**{N[first]}**{'（按约定指定）' if a.first else '（由种子随机决定）'}\n"
-                f"- 记号：`A1:黑2` 是暗牌，`A1:〔黑2〕` 是已翻开的牌；💬 场上发言（对手能看到），"
-                f"🎙️ 选手写给观众的解说（对手看不到），🃏 发牌员插话。\n\n"
-                f"## 起手牌（上帝视角）\n\n"
-                f"- {N['A']}：`{god_row(st, 'A')}`\n"
-                f"- {N['B']}：`{god_row(st, 'B')}`\n"
-                f"- 牌堆：黑 {b} 张，白 {w} 张\n\n"
-                f"## 开场")
+    log(st, f'# 达芬奇密码 · {a.title}：{N["A"]} vs {N["B"]}')
+    log(st, f"- 发牌员：Claude（胜负由规则引擎判定）\n"
+            f"- 选手：{who('A')} vs {who('B')}\n"
+            f"- 洗牌种子的 SHA-256（终局公布种子，可复验）：`{st['seed_hash']}`\n"
+            f"- 先手：**{N[first]}**{'（按约定指定）' if a.first else '（由种子随机决定）'}\n"
+            f"- 记号：`A1:黑2` 是暗牌，`A1:〔黑2〕` 是已翻开的牌；💬 场上发言（对手能看到），"
+            f"🎙️ 选手写给观众的解说（对手看不到），🃏 发牌员插话。\n\n"
+            f"## 起手牌（上帝视角）\n\n"
+            f"- {N['A']}：`{god_row(st, 'A')}`\n"
+            f"- {N['B']}：`{god_row(st, 'B')}`\n"
+            f"- 牌堆：黑 {b} 张，白 {w} 张\n\n"
+            f"## 开场")
+    save(a.dir, st, bytes.fromhex(key_hex))
+    print(DEALER_ONLY)
     print(f'KEY={key_hex}')
     print(f'种子哈希：{st["seed_hash"]}')
     print(f'先手：{N[first]}（{first}）')
     print(f'{N["A"]}（A）：{god_row(st, "A")}')
     print(f'{N["B"]}（B）：{god_row(st, "B")}')
-    print(f'直播稿：{live}')
+    print(f'直播稿对局中加密保存，终局 reveal 时导出到：{live}')
 
 
 def cmd_prompt(a, key):
     st = load(a.dir, key)
     p = a.player
     N = st['names']
-    v = view(st, p, opening=True)
-    save(a.dir, st, key)
+    v = opening_view(st, p)          # 不推进游标：重复执行不会让选手漏看事件
     if a.again:
-        print(f'{st["title"]}开始！规则和回复格式与之前完全相同。重新洗牌发牌，编号从头开始'
-              f'（你仍是 {p}，你的牌是 {p}1、{p}2……；与之前同名编号无关）。之前对局的经验你可以随便用。\n')
-        print('请先回复开场 JSON：{"table_talk": "开场白", "audience_note": "你对开局局面的判断", '
-              '"next_draw": "black 或 white"}\n')
-        print(v)
+        text = (f'{st["title"]}开始！规则和回复格式与之前完全相同。重新洗牌发牌，编号从头开始'
+                f'（你仍是 {p}，你的牌是 {p}1、{p}2……；与之前同名编号无关）。之前对局的经验你可以随便用。\n\n'
+                '请先回复开场 JSON：{"table_talk": "开场白", "audience_note": "你对开局局面的判断", '
+                '"next_draw": "black 或 white"}\n\n' + v)
+        forward(st, p, text)
         return
-    tpl = open(TEMPLATE, encoding='utf-8').read()
-    tpl = tpl.split('<!-- TEMPLATE START -->', 1)[1]
+    tpl = open(TEMPLATE, encoding='utf-8').read().split('<!-- TEMPLATE START -->', 1)[1]
     per = st['personas'][p]
     repl = {
         '<<NAME>>': N[p], '<<OPP>>': N[OPP[p]], '<<ME>>': p, '<<OPPID>>': OPP[p],
@@ -354,7 +424,7 @@ def cmd_prompt(a, key):
     }
     for k_, v_ in repl.items():
         tpl = tpl.replace(k_, v_)
-    print(tpl.strip())
+    forward(st, p, tpl.strip())
 
 
 def cmd_open(a, key):
@@ -363,7 +433,7 @@ def cmd_open(a, key):
     N = st['names']
     if p in st['opened']:
         die(f'{N[p]} 已经开过场了')
-    obj = read_json()
+    obj = read_reply('next_draw', 'table_talk')
     nd = text_field(obj, 'next_draw').lower()
     if nd not in COLORS:
         die('next_draw 必须是 black 或 white')
@@ -373,8 +443,8 @@ def cmd_open(a, key):
     if talk:
         st['events'].append({'type': 'talk', 'p': p, 'text': talk})
     st['turns'].append({'turn': 0, 'p': p, 'talk': talk, 'note': note, 'next_draw': nd})
+    log(st, f'### 开场 · {N[p]}\n\n💬 「{talk}」\n\n🎙️ {note}\n\n（第一回合想摸：{CN[nd]}牌）')
     save(a.dir, st, key)
-    append_live(st, f'### 开场 · {N[p]}\n\n💬 「{talk}」\n\n🎙️ {note}\n\n（第一回合想摸：{CN[nd]}牌）')
     print(f'✅ {N[p]} 开场已记录，第一回合摸 {CN[nd]}牌')
 
 
@@ -386,27 +456,33 @@ def cmd_start(a, key):
         die(f'对局已结束，{N[st["winner"]]} 获胜')
     if st['turn'] != p:
         die(f'现在轮到 {N[st["turn"]]}（{st["turn"]}）')
-    if p not in st['opened']:
-        die(f'{N[p]} 还没有开场：先把 prompt 发给它，再用 open 记录它的开场 JSON')
-    if not st['pending'] or st['pending']['turn'] != st['turn_no']:
-        color = st['pref'][p] or 'black'
-        pool = st['pool']
-        idx = next((i for i, t in enumerate(pool) if t['c'] == color), None)
-        if idx is None and pool:
-            idx = 0
-        if idx is None:
-            st['pending'] = {'turn': st['turn_no'], 'tid': None}
-            st['events'].append({'type': 'nodraw', 'p': p})
-        else:
-            t = pool.pop(idx)
-            st['counter'][p] += 1
-            tid = f'{p}{st["counter"][p]}'
-            st['tiles'][tid] = {'c': t['c'], 'n': t['n'], 'rev': False}
-            st['pending'] = {'turn': st['turn_no'], 'tid': tid, 'wanted': color}
-            st['events'].append({'type': 'draw', 'p': p, 'c': t['c']})
-            st['draws'].append({'p': p, 'wanted': color, 'c': t['c'], 'n': t['n']})
-    print(view(st, p))
+    missing = [q for q in 'AB' if q not in st['opened']]
+    if missing:
+        die('还有选手没开场：' + '、'.join(N[q] for q in missing) + '。先把 prompt 发给它，再用 open 记录开场 JSON')
+    pend = st['pending']
+    if pend and pend['turn'] == st['turn_no'] and pend.get('view'):
+        forward(st, p, pend['view'])      # 重复执行：原样再打印，不再摸牌
+        return
+    color = st['pref'][p] or 'black'
+    pool = st['pool']
+    idx = next((i for i, t in enumerate(pool) if t['c'] == color), None)
+    if idx is None and pool:
+        idx = 0
+    if idx is None:
+        st['pending'] = {'turn': st['turn_no'], 'tid': None}
+        st['events'].append({'type': 'nodraw', 'p': p})
+    else:
+        t = pool.pop(idx)
+        st['counter'][p] += 1
+        tid = f'{p}{st["counter"][p]}'
+        st['tiles'][tid] = {'c': t['c'], 'n': t['n'], 'rev': False}
+        st['pending'] = {'turn': st['turn_no'], 'tid': tid, 'wanted': color}
+        st['events'].append({'type': 'draw', 'p': p, 'c': t['c']})
+        st['draws'].append({'p': p, 'wanted': color, 'c': t['c'], 'n': t['n']})
+    text = turn_view(st, p)
+    st['pending']['view'] = text
     save(a.dir, st, key)
+    forward(st, p, text)
 
 
 def cmd_play(a, key):
@@ -420,13 +496,13 @@ def cmd_play(a, key):
     pend = st['pending']
     if not pend or pend['turn'] != st['turn_no']:
         die('这一手还没 start（还没摸牌）')
-    obj = read_json()
+    obj = read_reply('guesses')
 
     # ---- 校验：不通过就不改任何状态，把报错原样转给选手让它重交 ----
     gs = obj.get('guesses')
     if not isinstance(gs, list) or not gs:
         die('guesses 必须是非空列表，例如 [{"target": "B3", "number": 5}]')
-    plan, seen = [], set()
+    plan, seen, combos = [], set(), set()
     for g in gs:
         if not isinstance(g, dict):
             die('guesses 里每一项都要是 {"target": ..., "number": ...}')
@@ -443,7 +519,14 @@ def cmd_play(a, key):
             die(f'{tid} 的 number 不是整数')
         if not 0 <= num <= 11:
             die(f'{tid} 的 number 必须在 0–11 之间')
+        why = certainly_wrong(st, p, tid, num)
+        if why:
+            die(f'这一猜必错：{why}。请换一个数字或换一张牌重交')
+        combo = (st['tiles'][tid]['c'], num)
+        if combo in combos:
+            die(f'计划里有两张牌都猜成了{CN[combo[0]]}{num}，同一张牌不可能出现两次')
         seen.add(tid)
+        combos.add(combo)
         plan.append((tid, num))
     riw = None
     if pend['tid'] is None:
@@ -507,7 +590,6 @@ def cmd_play(a, key):
     if nd:
         st['pref'][p] = nd
     st['turns'].append(rec)
-    save(a.dir, st, key)
 
     L = [f'### 第 {n} 手 · {N[p]}', '']
     if pend['tid']:
@@ -530,8 +612,10 @@ def cmd_play(a, key):
     L += ['', board_line(st)]
     if st['winner']:
         L += ['', f'## 🏆 {N[st["winner"]]} 获胜！']
-    append_live(st, '\n'.join(L))
+    log(st, '\n'.join(L))
+    save(a.dir, st, key)
 
+    print(DEALER_ONLY)
     for r in rec['results']:
         print(f'{"✅" if r["ok"] else "❌"} {r["target"]} 猜 {r["num"]}（实际 {r["actual"]}）')
     if skipped:
@@ -557,14 +641,35 @@ def print_status(st):
 
 def cmd_status(a, key):
     st = load(a.dir, key)
-    print(f'{st["title"]}　开场已记录：{", ".join(st["opened"]) or "无"}')
+    print(DEALER_ONLY)
+    print(f'{st["title"]}　已开场：{", ".join(st["opened"]) or "无"}　已交终局感言：{", ".join(st["finals"]) or "无"}')
     print_status(st)
 
 
 def cmd_comment(a, key):
     st = load(a.dir, key)
-    append_live(st, f'> 🃏 **发牌员**：{a.text}')
-    print('✅ 已写入直播稿')
+    log(st, f'> 🃏 **发牌员**：{a.text}')
+    save(a.dir, st, key)
+    print('✅ 已记进直播稿')
+
+
+def cmd_live(a, key):
+    st = load(a.dir, key)
+    chunks = st.get('live_chunks', [])
+    if a.tail:
+        chunks = chunks[-a.tail:]
+    print(DEALER_ONLY)
+    print('\n\n'.join(chunks))
+
+
+def cmd_export(a, key):
+    st = load(a.dir, key)
+    out = a.out or st['live']
+    with open(out, 'w', encoding='utf-8') as f:
+        f.write(live_text(st))
+    if not st['winner']:
+        print('⚠️ 对局还在进行：导出的明文含双方底牌，选手子代理如果读文件就能看到。看完建议删掉。')
+    print(f'✅ 直播稿已导出：{out}')
 
 
 def cmd_final_prompt(a, key):
@@ -573,8 +678,12 @@ def cmd_final_prompt(a, key):
     N = st['names']
     if not st['winner']:
         die('对局还没结束')
+    if p in st['final_views']:
+        forward(st, p, st['final_views'][p])   # 重复执行：原样再打印
+        return
     L = [f'━━ {st["title"]} · 终局 ━━']
-    new = new_events(st, p)
+    new = events_since(st, p)
+    st['seen'][p] = len(st['events'])
     if new:
         L.append('【上次以来发生的事】')
         L += ['- ' + x for x in new]
@@ -586,21 +695,28 @@ def cmd_final_prompt(a, key):
     L.append('请最后回复一次 JSON：{"table_talk": "终局感言（对手会看到，60 字以内）", '
              '"audience_note": "给观众的复盘（3–5 句、200 字以内）：这局的关键转折、你哪一手的取舍现在怎么看。'
              '同样只写结论和要点，不需要复述完整推理。"}')
+    text = '\n'.join(L)
+    st['final_views'][p] = text
     save(a.dir, st, key)
-    print('\n'.join(L))
+    forward(st, p, text)
 
 
 def cmd_final(a, key):
     st = load(a.dir, key)
     N = st['names']
-    obj = read_json()
+    p = a.player
+    if not st['winner']:
+        die('对局还没结束，不能记终局感言')
+    if p in st['finals']:
+        die(f'{N[p]} 的终局感言已经记过了')
+    obj = read_reply('table_talk', 'audience_note')
     talk, note = text_field(obj, 'table_talk'), text_field(obj, 'audience_note')
-    if not st.get('final_header'):
-        append_live(st, '## 终局感言')
-        st['final_header'] = True
-        save(a.dir, st, key)
-    append_live(st, f'### {N[a.player]}\n\n💬 「{talk}」\n\n🎙️ {note}')
-    print(f'✅ 已记录 {N[a.player]} 的终局感言')
+    if not st['finals']:
+        log(st, '## 终局感言')
+    st['finals'].append(p)
+    log(st, f'### {N[p]}\n\n💬 「{talk}」\n\n🎙️ {note}')
+    save(a.dir, st, key)
+    print(f'✅ 已记录 {N[p]} 的终局感言')
 
 
 def replay_check(st):
@@ -631,13 +747,19 @@ def cmd_reveal(a, key):
     ok, msg = replay_check(st)
     ff = st.get('first_fixed')
     extra = f' --first {ff}' if ff else ''
-    append_live(st, f'## 种子公开\n\n- 种子：`{st["seed"]}`\n- SHA-256：`{sha(st["seed"])}`'
-                    f'（与开局公布的一致即说明没换过牌）\n'
-                    f'- 复验：{"通过" if ok else "失败"}——{msg}\n'
-                    f'- 自己复算：`python3 engine.py verify --seed {st["seed"]}{extra}`')
+    if not st.get('revealed'):
+        log(st, f'## 种子公开\n\n- 种子：`{st["seed"]}`\n- SHA-256：`{sha(st["seed"])}`'
+                f'（与开局公布的一致即说明没换过牌）\n'
+                f'- 复验：{"通过" if ok else "失败"}——{msg}\n'
+                f'- 自己复算：`python3 engine.py verify --seed {st["seed"]}{extra}`')
+        st['revealed'] = True
+    with open(st['live'], 'w', encoding='utf-8') as f:
+        f.write(live_text(st))
+    save(a.dir, st, key)
     print(f'种子：{st["seed"]}')
     print(f'SHA-256：{sha(st["seed"])}（开局公布：{st["seed_hash"]}）')
     print(('✅ 复验通过：' if ok else '❌ 复验失败：') + msg)
+    print(f'✅ 直播稿已导出：{st["live"]}')
 
 
 def cmd_history(a, key):
@@ -664,7 +786,7 @@ def main():
 
     def add(name, needs_key=True, player=False):
         s = sub.add_parser(name)
-        s.add_argument('--dir', default='davinci-match', help='对局目录（状态与直播稿）')
+        s.add_argument('--dir', default='davinci-match', help='对局目录（加密状态；终局导出的直播稿也放这里）')
         if needs_key:
             s.add_argument('--key', required=True)
         if player:
@@ -677,7 +799,7 @@ def main():
     s.add_argument('--persona-b', default='')
     s.add_argument('--first', choices=['A', 'B'], help='指定先手；不给则由种子随机（掷硬币）')
     s.add_argument('--title', default='第一局')
-    s.add_argument('--live', default='live.md')
+    s.add_argument('--live', default='live.md', help='终局导出的直播稿文件名；已存在会自动加 -2、-3 后缀')
     s.add_argument('--force', action='store_true')
     s = add('prompt', player=True)
     s.add_argument('--again', action='store_true')
@@ -686,6 +808,10 @@ def main():
     add('status')
     s = add('comment')
     s.add_argument('--text', required=True)
+    s = add('live')
+    s.add_argument('--tail', type=int, default=0)
+    s = add('export')
+    s.add_argument('--out')
     s = add('reveal')
     s.add_argument('--force', action='store_true')
     s = sub.add_parser('verify')
@@ -698,8 +824,8 @@ def main():
         return cmd_verify(a)
     key = bytes.fromhex(a.key)
     {'prompt': cmd_prompt, 'open': cmd_open, 'start': cmd_start, 'play': cmd_play, 'status': cmd_status,
-     'comment': cmd_comment, 'final-prompt': cmd_final_prompt, 'final': cmd_final, 'reveal': cmd_reveal,
-     'history': cmd_history}[a.cmd](a, key)
+     'comment': cmd_comment, 'live': cmd_live, 'export': cmd_export, 'final-prompt': cmd_final_prompt,
+     'final': cmd_final, 'reveal': cmd_reveal, 'history': cmd_history}[a.cmd](a, key)
 
 
 if __name__ == '__main__':
