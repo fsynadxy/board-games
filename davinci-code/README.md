@@ -6,7 +6,7 @@
 |---|---|
 | `matches/` | 三局对局的直播稿（上帝视角，含双方场上发言、观众解说、发牌员插话、洗牌种子复验），以及当时用的发牌引擎 |
 | `animation/` | 动画《达芬奇密码 · 姐妹对决》：成片在 `animation/output/`，剧本 `script.py`，分镜表 `storyboard.md`，制作说明见 `animation/README.md` |
-| `../.claude/skills/davinci-code-arena/` | 「即玩」skill：一句话让 AI 选手之间开一局，Claude 当发牌员；在这个仓库里打开 Claude Code 就能直接用 |
+| [`../.claude/skills/davinci-code-arena/`](../.claude/skills/davinci-code-arena/) | 「即玩」skill：一句话让 AI 选手之间开一局，Claude 当发牌员。安装和用法见[仓库首页](../README.md) |
 
 ## 三局结果
 
