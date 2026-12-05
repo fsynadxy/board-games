@@ -62,13 +62,13 @@ def bubble(text, size):
     return im
 
 
-def main(src, out, out_raw, with_bubble=True):
+def main(src, out, out_raw, with_bubble=False, title_size=190, tag_size=54, top=-18):
     base = fit(src)
     base.convert('RGB').save(out_raw, quality=95)
-    title = text_layer('达芬奇密码', 190, (240, 122, 42), 14, (255, 255, 255))
-    base.alpha_composite(title, ((W - title.width) // 2, -18))
-    tag = pill('AI 姐妹对决 · 三局两胜', 54, (255, 255, 255), (214, 92, 52, 255))
-    base.alpha_composite(tag, ((W - tag.width) // 2, title.height - 62))
+    title = text_layer('达芬奇密码', title_size, (240, 122, 42), 14, (255, 255, 255))
+    base.alpha_composite(title, ((W - title.width) // 2, top))
+    tag = pill('AI 姐妹对决 · 三局两胜', tag_size, (255, 255, 255), (214, 92, 52, 255))
+    base.alpha_composite(tag, ((W - tag.width) // 2, top + title.height - 44))
     if with_bubble:
         b = bubble('你手里没有黑 8 ！', 58)
         base.alpha_composite(b, (150, 330))
@@ -77,4 +77,6 @@ def main(src, out, out_raw, with_bubble=True):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2], sys.argv[3])
+    # 用法：make_cover.py 插画 带标题输出 无字输出 [标题字号] [副标题字号] [顶部偏移]
+    nums = [int(x) for x in sys.argv[4:7]]
+    main(sys.argv[1], sys.argv[2], sys.argv[3], False, *nums)
